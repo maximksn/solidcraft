@@ -512,9 +512,25 @@ pub struct FailedFeature {
 }
 
 impl FailedFeature {
+    /// A failed sketch solve can retain its previous geometry and have a warning
+    /// instead of a feature error. Include it in rebuild diagnostics as well.
+    pub(crate) fn message(r: &solidcraft_doc::FeatureResult) -> Option<String> {
+        if let Some(error) = &r.error {
+            return Some(error.clone());
+        }
+        if r.skipped || r.stale {
+            return None;
+        }
+        let sketch = r.state.sketch(r.id)?;
+        if sketch.report.ok() {
+            return None;
+        }
+        Some(r.warning.clone().unwrap_or_else(|| sketch.report.failure(|f| format!("sketch constraints could not be satisfied ({f})"))))
+    }
+
     /// The features of `results` that failed.
     pub fn of(results: &[solidcraft_doc::FeatureResult]) -> Vec<FailedFeature> {
-        results.iter().filter_map(|r| r.error.as_ref().map(|e| FailedFeature { feature: r.name.clone(), error: e.clone() })).collect()
+        results.iter().filter_map(|r| Self::message(r).map(|error| FailedFeature { feature: r.name.clone(), error })).collect()
     }
 }
 
@@ -545,14 +561,6 @@ pub struct ParamRename {
 pub struct ParamChanged {
     #[serde(flatten)]
     pub body: ParamChangedBody,
-    /// The linked components whose bodies were worked out again because a parameter their
-    /// link sets changed value (`component.link_parameters`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub linked: Vec<String>,
-    /// Linked components that kept their bodies, and why (their file is gone, or changed since
-    /// the last Update Links).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub link_warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -627,8 +635,9 @@ pub struct ParamListKeys {
     /// Only the favourites. When true, `filter` isn't read. Default: false.
     #[serde(default, deserialize_with = "list_favorites")]
     pub favorites: Option<bool>,
-    /// Which parameters, ignoring case: `all`, `user`, `sketch` (dimensions), `feature` (inputs),
-    /// `model` (every one but the user's) or `favorites`. Anything else lists all. Default: all.
+    /// Which parameters, ignoring case: `all`, `user`, `sketch` (dimensions), `driven` (read-only
+    /// driven sketch dimensions), `feature` (inputs), `model` (every one but the user's) or
+    /// `favorites`. Anything else lists all. Default: all.
     #[serde(default, deserialize_with = "list_filter")]
     pub filter: Option<String>,
 }
@@ -685,12 +694,12 @@ pub struct ParameterRow {
     /// Why it can't be worked out, when it can't.
     pub error: Option<String>,
     pub comment: String,
-    /// `user`, `sketch` (a dimension) or `feature` (a feature's named input).
+    /// `user`, `sketch` (a dimension), `driven` (a read-only driven sketch dimension) or `feature` (a feature's named input).
     pub source: String,
-    /// For a feature input: the feature.
+    /// For a feature input or driven dimension: the feature or sketch name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feature: Option<String>,
-    /// For a feature input: the input's label.
+    /// For a feature input or driven dimension: the input's label.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
     pub favorite: bool,
@@ -701,6 +710,9 @@ pub struct ParameterRow {
     /// A text parameter's text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// True for read-only evaluated parameters (such as driven sketch dimensions).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 impl From<ParamRow> for ParameterRow {
@@ -720,6 +732,7 @@ impl From<ParamRow> for ParameterRow {
             uses: r.uses,
             used_by: r.used_by,
             text: r.text,
+            read_only: r.read_only,
         }
     }
 }
@@ -772,8 +785,6 @@ pub enum ParameterUser {
     Canvas { canvas: u64, name: String, input: String },
     /// An occurrence moved by an expression (`input` names the axis, e.g. `translate y`).
     Occurrence { occurrence: u64, name: String, input: String },
-    /// The expression a linked component gives its design's parameter `parameter`.
-    Link { component: u64, name: String, parameter: String },
 }
 
 impl From<ParamUser> for ParameterUser {
@@ -788,7 +799,6 @@ impl From<ParamUser> for ParameterUser {
             ParamUser::Rule { kind, name, field } => ParameterUser::Rule { kind, name, field },
             ParamUser::Canvas { canvas, name, input } => ParameterUser::Canvas { canvas, name, input },
             ParamUser::Occurrence { occurrence, name, input } => ParameterUser::Occurrence { occurrence, name, input },
-            ParamUser::Link { component, name, parameter } => ParameterUser::Link { component, name, parameter },
         }
     }
 }

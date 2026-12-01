@@ -1,4 +1,4 @@
-//! Rib, Web, Emboss, Dome, Hull, Replace Face, Align and Remove.
+//! Rib, Web, Emboss, Dome, Replace Face, Align and Remove.
 
 use serde_json::Value;
 use solidcore_record::Vec3;
@@ -16,9 +16,7 @@ use super::features::{
 use crate::params::{bad, bool_, expr, expr_problem, req_expr, str_, string_list, vec3};
 use crate::schema::align::AlignParams;
 use crate::schema::features::FeatureResult;
-use crate::schema::features_more::{
-    BoundaryFillParams, CoilParams, DomeParams, EmbossParams, HullParams, RemoveParams, ReplaceFaceParams, RibParams,
-};
+use crate::schema::features_more::{BoundaryFillParams, CoilParams, DomeParams, EmbossParams, RemoveParams, ReplaceFaceParams, RibParams};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 
@@ -30,7 +28,6 @@ const BOUNDARY_FILL_CONTRACT: TypedContract<BoundaryFillParams> = TypedContract:
 const COIL_CONTRACT: TypedContract<CoilParams> = TypedContract::new();
 const EMBOSS_CONTRACT: TypedContract<EmbossParams> = TypedContract::new();
 const DOME_CONTRACT: TypedContract<DomeParams> = TypedContract::new();
-const HULL_CONTRACT: TypedContract<HullParams> = TypedContract::new();
 const REPLACE_FACE_CONTRACT: TypedContract<ReplaceFaceParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
@@ -43,8 +40,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "tools: [bodies]; cells: [[x,y,z] a point inside each cell to fill (a cell: inside some tools, outside the rest)]; operation?: new|join|cut|intersect; remove_tools?: bool",
         ),
     CommandSpec::new("solid.coil", "Coil", crate::checked!("solid.coil", coil)).begins_edit().at("SOLID", "CREATE").icon("coil").contract(&COIL_CONTRACT).output(output_schema_for::<FeatureResult>).params(
-        "diameter; two of revolutions (or turns), height, pitch; height_measure?: center_line|overall (what height measures: the helix's centre line, the default, or end to end; overall with square ends needs pitch); section_size; section?: circular|square; section_position?: inside|center|outside; \
-         base?: [x,y,z] (numbers in mm or length expressions; default: the origin); axis?: X|Y|Z|[x,y,z]|revolve axis reference (default Z; use {type: sketch_axis, axis: x|y} for the profile sketch's axis; picked references supply their base and stay linked); start_angle?; clockwise?: bool; reversed?: bool (grow against the axis; the hand set by clockwise is kept); \
+        "diameter (optional when axis is a circular edge, a cylinder face or a flat end face with a round outline: it then follows that circle); two of revolutions (or turns), height, pitch; height_measure?: center_line|overall (what height measures: the helix's centre line, the default, or end to end; overall with square ends needs pitch); section_size (a circle's diameter, a square's or an equilateral triangle's side); section?: circular|square|triangle (a triangle points at the axis); section_position?: inside|center|outside; \
+         base?: [x,y,z] (numbers in mm or length expressions; default: the origin); axis?: X|Y|Z|[x,y,z]|revolve axis reference|{face: [x,y,z]} on a flat end face (the coil starts at the face's centre, or its round outline's, and grows along its outward normal; reversed grows into the body) (default Z; use {type: sketch_axis, axis: x|y} for the profile sketch's axis; picked references supply their base and stay linked); start_angle?; clockwise?: bool; reversed?: bool (grow against the axis; the hand set by clockwise is kept); \
          end_cut?: axial|square (the wire's ends in a plane through the axis, the default, or square to the wire); \
          sketch? (a sketch; its plane is the section plane, so its placement sets the radius and start phase), profiles? (default: all; one closed profile without holes); \
          operation?, targets?, name?, body_name?",
@@ -75,14 +72,6 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(super::model_selection::body_faces)
         .params(
             "face: [x,y,z] on a planar face, or a face name from model.faces; height: expr (along the face's outward normal); shape?: elliptical|spherical (default elliptical: a quarter ellipse, on a circle a half ellipsoid; spherical: the sphere through the rim and the apex, on a circle); reverse?: bool (cut into the body: not supported yet, refused); body? (the face's body when the name alone does not say)",
-        ),
-    CommandSpec::new("solid.hull", "Hull", crate::checked!("solid.hull", hull)).begins_edit()
-        .at("SOLID", "CREATE")
-        .icon("bounding_solid")
-        .contract(&HULL_CONTRACT)
-        .output(output_schema_for::<FeatureResult>)
-        .params(
-            "points?: [[x,y,z],...] (numbers or length expressions); bodies?: [names] (bodies with planar faces: their corners); operation?: new|join|cut|intersect (default new); targets?: [body names] for join/cut/intersect. The convex hull of all of them: one solid of planar faces",
         ),
     CommandSpec::new("solid.replace_face", "Replace Face", crate::checked!("solid.replace_face", replace_face)).begins_edit()
         .contract(&REPLACE_FACE_CONTRACT)
@@ -130,12 +119,30 @@ fn coil(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         (axis_expr_param(s, p, cmd)?.0, None)
     };
-    let diameter = if profile_mode {
+    // A circular edge, a cylinder or a flat end face picked as the axis gives the diameter when
+    // none is typed; the coil then follows it as the model changes.
+    let typed_diameter = p.get("diameter").filter(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty()));
+    let picked_diameter = match (&axis_ref, profile_mode || typed_diameter.is_some()) {
+        (Some(solidcraft_doc::AxisRef::Model { geo }), false) => coil_picked_diameter(s, geo, cmd)?,
+        _ => None,
+    };
+    let diameter = if profile_mode || picked_diameter.is_some() {
         None
     } else {
         let d = req_expr(cmd, p, "diameter")?;
         check_expr(s, &d, Kind::Length, cmd, "diameter")?;
         Some(d)
+    };
+    // What the overall height works out from: the typed diameter, else the picked one now.
+    let sized;
+    let p = match picked_diameter {
+        Some(d) => {
+            let mut with = p.clone();
+            with["diameter"] = serde_json::json!(format!("{d} mm"));
+            sized = with;
+            &sized
+        }
+        None => p,
     };
     let turns = expr(p, "revolutions").or_else(|| expr(p, "turns"));
     let (height, pitch) = (expr(p, "height"), expr(p, "pitch"));
@@ -166,7 +173,8 @@ fn coil(s: &mut Session, p: &Value) -> Result<Value> {
     let section = match str_(p, "section").map(str::to_ascii_lowercase).as_deref() {
         None | Some("circular" | "circle") => solidcraft_doc::CoilSection::Circular,
         Some("square") => solidcraft_doc::CoilSection::Square,
-        Some(o) => return Err(bad(cmd, format!("unknown section `{o}` (circular or square)"))),
+        Some("triangle" | "triangular") => solidcraft_doc::CoilSection::Triangle,
+        Some(o) => return Err(bad(cmd, format!("unknown section `{o}` (circular, square or triangle)"))),
     };
     let position = match str_(p, "section_position").map(str::to_ascii_lowercase).as_deref() {
         None | Some("center" | "on" | "on_center") => 0,
@@ -269,32 +277,6 @@ fn dome(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let reverse = bool_(p, "reverse").unwrap_or(false);
     add_face_feature(&picked, s, p, FeatureKind::Dome { face: FacePick(face), height, shape, reverse, body: picked.body.clone().map(BodyName) })
-}
-
-/// `solid.hull`: the convex hull of `points` and of the corners of `bodies`, which must have
-/// planar faces.
-fn hull(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "solid.hull";
-    let mut points = Vec::new();
-    match p.get("points") {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(list)) if list.len() <= solidcraft_kernel::MAX_HULL_POINTS => {
-            for v in list {
-                let at =
-                    point_param(s, &serde_json::json!({ "point": v }), "point", cmd)?.ok_or_else(|| bad(cmd, "`points` holds [x, y, z] points"))?;
-                points.push(at);
-            }
-        }
-        Some(_) => return Err(bad(cmd, "`points` must be a list of [x, y, z] points")),
-    }
-    let bodies: Vec<BodyName> = string_list(cmd, p, "bodies")?.into_iter().map(BodyName).collect();
-    if let Some(b) = bodies.iter().find(|b| s.model.state().body(&b.0).is_none()) {
-        return Err(bad(cmd, format!("no body `{}`", b.0)));
-    }
-    if points.is_empty() && bodies.is_empty() {
-        return Err(bad(cmd, "give `points`, `bodies` or both"));
-    }
-    add_feature(s, p, FeatureKind::Hull { points, bodies, operation: super::features::operation(p, cmd)? })
 }
 
 fn emboss(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1030,6 +1012,21 @@ fn overall_height(s: &Session, p: &Value, cmd: &str, profile_mode: bool, height:
     let [h, size, pitch, diameter] = length_operands(s, [(&h, &unit), (&size, &unit), (pitch, &unit), (&diameter, &unit)]);
     // The section's centre runs round a circle of diameter `diameter + position * size`.
     Ok(Some(format!("({h}) - ({size}) / sqrt(1 + (({pitch}) / (pi * (({diameter}) + {position} * ({size}))))^2)").into()))
+}
+
+/// The diameter a Coil's picked axis gives it now (a circular edge, a cylinder face, a flat end
+/// face's round outline), `None` for a pick with no diameter of its own.
+fn coil_picked_diameter(s: &Session, geo: &solidcraft_doc::construct::GeoRef, cmd: &str) -> Result<Option<f64>> {
+    let found = match geo {
+        solidcraft_doc::construct::GeoRef::PlacedEdge { .. } => {
+            solidcraft_doc::construct::coil_placed_edge_diameter(&s.placed_document(), &s.model.state(), geo)
+        }
+        _ => {
+            let world = s.world_state()?;
+            solidcraft_doc::construct::coil_model_diameter(world.as_ref(), geo)
+        }
+    };
+    Ok(found.map_err(|error| bad(cmd, format!("`axis`: {error}")))?.filter(|d| d.is_finite() && *d > 0.0))
 }
 
 pub(crate) fn coil_placed_edge(s: &Session, v: Option<&Value>, cmd: &str) -> Result<Option<solidcraft_doc::construct::GeoRef>> {
