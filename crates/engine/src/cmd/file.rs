@@ -155,7 +155,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "path? (default: current file; a name that opens as another kind of file, such as .step, .stl or .dxf, is refused: file.export writes those); ",
             "format?: container|json (default: json for .json, otherwise container); ",
             "compression?: fast|compact (default: fast); ",
-            "cache?: bool (the evaluated model, so the design opens without rebuilding; default: true; left out, without waiting, while an imported file's check of its parts still runs); ",
+            "cache?: bool (the evaluated model, so the design opens without rebuilding; default: true; a save keeping it waits for an imported file's check of its parts); ",
             "linked_bodies?: bool (the bodies of linked designs and linked STEP files, with a linked design's mesh bodies; false: the file keeps each link without its bodies, opening the design reads them from the linked files again, and a container has no saved model; a link whose file cannot be read now keeps its bodies and is named in warnings; default: as the design was last saved or opened, true for a new design); ",
             "preview?: bool (saved display meshes, default: false); ",
             "overwrite?: bool (replace the design's file even though another program or computer changed it since it was opened or saved; without it that save is refused); ",
@@ -172,7 +172,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "path (a design file name, .sc as a rule; one that opens as another kind of file, such as .step, .stl or .dxf, is refused: file.export writes those); ",
             "format?: container|json (default: json for .json, otherwise container); ",
             "compression?: fast|compact (default: fast); ",
-            "cache?: bool (the evaluated model, so the design opens without rebuilding; default: true; left out, without waiting, while an imported file's check of its parts still runs); ",
+            "cache?: bool (the evaluated model, so the design opens without rebuilding; default: true; a save keeping it waits for an imported file's check of its parts); ",
             "linked_bodies?: bool (the bodies of linked designs and linked STEP files, with a linked design's mesh bodies; false: the file keeps each link without its bodies, opening the design reads them from the linked files again, and a container has no saved model; a link whose file cannot be read now keeps its bodies and is named in warnings; default: as the design was last saved or opened, true for a new design); ",
             "preview?: bool (saved display meshes, default: false); ",
             "overwrite?: bool (as file.save, when `path` is the design's own file); ",
@@ -2861,6 +2861,13 @@ fn write_bytes(
     sign: bool,
     signing_key: Option<&str>,
 ) -> Result<Value> {
+    // A save keeping the cache waits for the imports' checks of their parts and takes in what
+    // they found: saved before they end, the design would read every imported file again when
+    // it opens. A window saves on a copy of its session, beside the window.
+    if cache && s.model.checking_imports() {
+        s.model.wait_import_checks();
+        s.settle_import_checks();
+    }
     // Before the bytes are made: a check that ends meanwhile leaves this save without the cache.
     let skip_reason = cache.then(|| s.model.cache_skip_reason(&s.design_saved(Some(path)))).flatten();
     let chain = s.provenance_chain.clone().unwrap_or_default();
