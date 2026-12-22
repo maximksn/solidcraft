@@ -225,6 +225,11 @@ fn prune_params(doc: &mut Document) {
         }
         used.extend(doc.assembly.exprs().into_iter().flat_map(|(_, _, e)| references(e)));
         used.extend(doc.occurrences.iter().flat_map(|o| &o.expressed_moves).flat_map(|m| m.exprs()).flat_map(|(_, e)| references(e)));
+        // A quantity and a built part number name parameters too.
+        for m in std::iter::once(&doc.metadata).chain(doc.components.iter().map(|c| &c.metadata)) {
+            used.extend(m.bom_quantity().into_iter().flat_map(references));
+            used.extend(m.text(solidcraft_doc::metadata::PART_NUMBER_EXPRESSION).into_iter().flat_map(solidcraft_doc::text_params::references));
+        }
         used.extend(doc.params.iter().flat_map(|p| references(&p.expr)));
         used.extend(doc.text_params.iter().filter(|p| p.built).flat_map(|p| solidcraft_doc::text_params::references(&p.text)));
         let before = doc.params.len();
@@ -1225,6 +1230,7 @@ fn clear_history(s: &mut Session, sc: &Scope) {
         c.parent = up;
     }
     d.remove_configuration_components(children);
+    d.remove_configuration_occurrences(inner);
     d.occurrences.retain(|o| !inner.contains(&o.id));
     d.body_components.retain(|_, c| !sc.subtree.contains(c));
     d.body_offsets.retain(|b, _| !sc.bodies.contains(b));
@@ -2142,6 +2148,37 @@ mod tests {
         (s, plate, other)
     }
 
+    #[test]
+    fn the_new_design_keeps_the_parameters_its_parts_quantities_and_part_numbers_name() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-extract-parameters-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "span", "expression": "500 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "code", "expression": "7 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "unused", "expression": "3 mm"}));
+        let unit = run(&mut s, "component.create", json!({"name": "Unit"}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        let cable = run(&mut s, "component.create", json!({"name": "Cable", "parent": unit, "virtual": true, "bom_quantity": "2 * span + 50 mm"}))
+            ["component"]
+            .clone();
+        run(&mut s, "component.metadata.set", json!({"component": cable, "part_number_expression": "'CAB-' + number(code, 0)"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let path = dir.join("unit.solidcraft");
+        run(&mut s, "component.extract", json!({"component": unit, "path": path}));
+
+        let mut new = Session::default();
+        run(&mut new, "doc.open", json!({"path": path}));
+        let row = |new: &mut Session| run(new, "assembly.bom", json!({}))["rows"][0].clone();
+        let cable = row(&mut new);
+        assert_eq!((&cable["quantity"], &cable["part_number"]), (&json!(1050.0), &json!("CAB-7")), "{cable}");
+        // They still follow the parameters there.
+        run(&mut new, "parameters.change", json!({"name": "span", "expression": "700 mm"}));
+        run(&mut new, "parameters.change", json!({"name": "code", "expression": "9 mm"}));
+        let cable = row(&mut new);
+        assert_eq!((&cable["quantity"], &cable["part_number"]), (&json!(1450.0), &json!("CAB-9")), "{cable}");
+        assert!(!new.doc.params.iter().any(|p| p.name == "unused"), "a parameter nothing names still stays behind");
+    }
+
     /// The extracted component's own placement keeps its display opacity; those of the placements
     /// that went into the new design go with them.
     #[test]
@@ -2174,6 +2211,25 @@ mod tests {
         let mut part = Session::default();
         run(&mut part, "doc.open", json!({"path": dir.join("plate.solidcraft")}));
         assert_eq!(part.visibility.disabled_occurrences, vec![vec![inner]], "in the new design");
+    }
+
+    /// A configuration column that suppresses a placement inside the extracted component goes
+    /// with that placement (#33176): a column left for it would refuse every row afterwards.
+    #[test]
+    fn extract_drops_the_suppression_column_of_a_placement_that_leaves() {
+        use solidcraft_doc::config::Column;
+        let dir = folder("occurrence-column");
+        let (mut s, plate, _) = assembly();
+        let outer = s.doc.occurrence_of(plate).unwrap().id;
+        let inner = s.doc.occurrences.iter().find(|o| o.parent == plate).unwrap().id;
+        run(&mut s, "file.save", json!({"path": dir.join("asm.solidcraft")}));
+        run(&mut s, "config.configure", json!({"occurrences": [inner, outer]}));
+        run(&mut s, "config.row", json!({"name": "Bare", "values": {format!("suppress_occurrence:{inner}"): true}}));
+        run(&mut s, "component.extract", json!({"component": "Plate", "path": dir.join("plate.solidcraft")}));
+        assert_eq!(s.doc.configs.columns, [Column::SuppressOccurrence(outer)]);
+        assert!(s.doc.configs.rows.iter().all(|row| row.cells == ["false"]), "{:?}", s.doc.configs.rows);
+        run(&mut s, "config.activate", json!({"row": "Bare"}));
+        assert_eq!(s.doc.active_occurrences().filter(|o| o.id == outer).count(), 1);
     }
 
     #[test]
