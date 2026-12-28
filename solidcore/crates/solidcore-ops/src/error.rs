@@ -77,6 +77,13 @@ pub enum Error {
         /// The operand's vertex the result must hold.
         at: [f64; 3],
     },
+    /// An intersection of solids whose result is a whole operand, though the point `at` of that
+    /// operand's boundary lies outside the other: an intersection of the operands was missed
+    /// (#37969).
+    IntersectionKeptOutside {
+        /// The operand's point the result must not hold.
+        at: [f64; 3],
+    },
     /// A union of solids whose result leaves the point `at` of an operand's boundary outside its
     /// material, though a union holds all of both: the result lost material of that operand,
     /// and an intersection of the operands was missed (#35905).
@@ -633,10 +640,13 @@ pub enum Error {
     /// the edge closes: its slope along the edge at the start differs from its slope at the end
     /// (the kernel's `BlendRefusal::LawCornerWhereItCloses`, #24765). The round's two ends at
     /// the edge's one vertex are two circles of one ball, which a round closing on itself joins
-    /// only where they nearly coincide. Given in place of the round's own failure to build (a
-    /// generic kernel failure, [`Error::BlendFailed`], or a result that is not a solid) because
-    /// the law has that corner, not as a proof that the corner caused it: the failure is kept as
-    /// `cause`. A law with one slope at both ends has no such corner.
+    /// only where they nearly coincide. A circular rim is then built from another place on it (the
+    /// kernel's `closed_rim`, #29647); this is for an edge that does not build so either. Given
+    /// in place of the round's own failure to build (a generic kernel failure,
+    /// [`Error::BlendFailed`], or a result that is not a solid) because the law has that corner,
+    /// not as a proof that the corner caused it: the failure is kept as `cause`, a circular rim's
+    /// second one where that is an [`Error::BlendFailed`]. A law with one slope at both ends has
+    /// no such corner.
     LawCornerWhereItCloses {
         /// The closed edge's index.
         edge: usize,
@@ -907,6 +917,7 @@ impl Error {
             Error::Mesh(..) => "Mesh",
             Error::Empty => "Empty",
             Error::EmptyRefuted { .. } => "EmptyRefuted",
+            Error::IntersectionKeptOutside { .. } => "IntersectionKeptOutside",
             Error::UnionLostMaterial { .. } => "UnionLostMaterial",
             Error::ToolMissed { .. } => "ToolMissed",
             Error::PieceLost { .. } => "PieceLost",
@@ -1041,6 +1052,7 @@ impl Error {
             // a missed intersection, a caught panic, and a failure the kernel marks as its own
             // fault whatever its kind
             Error::EmptyRefuted { .. }
+            | Error::IntersectionKeptOutside { .. }
             | Error::UnionLostMaterial { .. }
             | Error::ToolMissed { .. }
             | Error::PieceLost { .. }
@@ -2086,6 +2098,12 @@ pub enum RoomReason {
     /// The round's end misses the edge it should end on: a contact line runs past where its
     /// face meets the face the round ends on (an opening cut beside the round's end).
     EndOverflowsSideEdge,
+    /// A round over both floor edges of a groove would fill a hole in the floor, or in a side
+    /// below its contact line.
+    HoleInBand,
+    /// A round over both floor edges of a groove would bury a boss on the floor, or on a side
+    /// below its contact line.
+    BossInBand,
 }
 
 /// What the largest size that builds a refused blend ([`Error::TooLarge`]) sizes.
@@ -2143,6 +2161,12 @@ impl RoomReason {
             }
             RoomReason::EndOverflowsSideEdge => {
                 "the round runs past the edge where it should end, into an opening beside its end"
+            }
+            RoomReason::HoleInBand => {
+                "the round would remove the hole inside its band, which it cannot keep yet: round it smaller, or make the hole after the round"
+            }
+            RoomReason::BossInBand => {
+                "the round would remove the boss inside its band, which it cannot keep yet: round it smaller, or make the boss after the round"
             }
         }
     }
@@ -2224,7 +2248,11 @@ impl std::fmt::Display for Error {
             Error::Empty => write!(f, "the result is empty"),
             Error::EmptyRefuted { at: [x, y, z] } => write!(
                 f,
-                "the result is empty, but the operand's vertex ({x}, {y}, {z}) lies where it must have material: an intersection was missed"
+                "the result is empty, but the operand's point ({x}, {y}, {z}) lies where it must have material: an intersection was missed"
+            ),
+            Error::IntersectionKeptOutside { at: [x, y, z] } => write!(
+                f,
+                "the intersection is a whole operand, but the operand's point ({x}, {y}, {z}) lies outside the other: an intersection was missed"
             ),
             Error::UnionLostMaterial { at: [x, y, z] } => write!(
                 f,
@@ -3313,8 +3341,8 @@ mod no_answer_tests {
         defeature::DefeatureFailure, fill::FillFailure, geom::GeomFailure, heal::HealFailure,
         intersect::IntersectFailure, mass::MassFailure, nurbs::NurbsFailure, offset::OffsetFailure,
         primitive::PrimitiveFailure, query::QueryFailure, surface::SurfaceFailure,
-        sweep::SweepFailure, teeth::TeethFailure, threads::ThreadFailure,
-        topology::TopologyFailure, Failure, Reason, SM_ERR, SM_ERR_INVALID_INPUT,
+        sweep::SweepFailure, threads::ThreadFailure, topology::TopologyFailure, Failure, Reason,
+        SM_ERR, SM_ERR_INVALID_INPUT,
     };
     use solidcore::surface::extend::ExtendRefusal;
     use solidcore::topology::{EdgeId, FaceId, RegionId};
@@ -3450,12 +3478,6 @@ mod no_answer_tests {
                 stations: 64,
             })),
             typed(Reason::Fill(FillFailure::NoTouchingLine)),
-            typed(Reason::Teeth(TeethFailure::OutOfRange {
-                what: "x",
-                value: 0.0,
-                above: 0.0,
-                up_to: 1.0,
-            })),
             typed(Reason::Threads(ThreadFailure::NotFinite { what: "x" })),
             typed(Reason::FootPastDomainEnd {
                 support: 0,
@@ -3907,6 +3929,8 @@ mod remedy_tests {
             (Error::Empty, None),
             // an intersection was missed: the kernel's fault
             (Error::EmptyRefuted { at: p }, REPORT),
+            // an intersection was missed: the kernel's fault
+            (Error::IntersectionKeptOutside { at: p }, REPORT),
             // an intersection was missed: the kernel's fault
             (Error::UnionLostMaterial { at: p }, REPORT),
             // an intersection was missed: the kernel's fault
